@@ -12,7 +12,7 @@ class OrderLog(BaseLog):
     MESSAGE_REQUEST_INIT_DC_PAGE_FAIL = '请求初始化订单页面失败'
 
     MESSAGE_SUBMIT_ORDER_REQUEST_FAIL = '提交订单失败，错误原因 {} \n'
-    MESSAGE_SUBMIT_ORDER_REQUEST_SUCCESS = '提交订单成功'
+    MESSAGE_SUBMIT_ORDER_REQUEST_SUCCESS = '铁路已受理出行请求，尚未确认订单'
     MESSAGE_CHECK_ORDER_INFO_FAIL = '检查订单失败，错误原因 {} \n'
     MESSAGE_CHECK_ORDER_INFO_SUCCESS = '检查订单成功'
 
@@ -22,7 +22,7 @@ class OrderLog(BaseLog):
     MESSAGE_GET_QUEUE_LESS_TICKET = '排队失败，目前排队人数已经超过余票张数'
     MESSAGE_GET_QUEUE_COUNT_FAIL = '排队失败，错误原因 {}'
 
-    MESSAGE_CONFIRM_SINGLE_FOR_QUEUE_SUCCESS = '# 提交订单成功！#'
+    MESSAGE_CONFIRM_SINGLE_FOR_QUEUE_SUCCESS = '已进入排队，等待订单号'
     MESSAGE_CONFIRM_SINGLE_FOR_QUEUE_ERROR = '出票失败，错误原因 {}'
     MESSAGE_CONFIRM_SINGLE_FOR_QUEUE_FAIL = '提交订单失败，错误原因 {}'
 
@@ -30,7 +30,7 @@ class OrderLog(BaseLog):
     MESSAGE_QUERY_ORDER_WAIT_TIME_FAIL = '排队失败，错误原因 {}'
     MESSAGE_QUERY_ORDER_WAIT_TIME_INFO = '第 {} 次排队，请耐心等待'
 
-    MESSAGE_ORDER_SUCCESS_NOTIFICATION_TITLE = '车票购买成功！'
+    MESSAGE_ORDER_SUCCESS_NOTIFICATION_TITLE = '订单已生成，请核对支付状态'
     MESSAGE_ORDER_SUCCESS_NOTIFICATION_CONTENT = '请及时登录12306账号[{}]，打开 \'未完成订单\'，在30分钟内完成支付!'
     MESSAGE_ORDER_SUCCESS_NOTIFICATION_INFO = '\t\t车次信息： {} {}[{}] -> {}[{}]，乘车日期 {}，席位：{}，乘车人：{}'
 
@@ -52,7 +52,7 @@ class OrderLog(BaseLog):
     @classmethod
     def print_ticket_did_ordered(cls, order_id):
         self = cls()
-        self.add_quick_log('# 车票购买成功，订单号 {} #'.format(order_id))
+        self.add_quick_log('# 订单已生成，请核对支付状态，订单号 {} #'.format(order_id))
         self.flush()
         return self
 

@@ -22,7 +22,6 @@ class DomBounding:
         self.height = rect['height']
 
 
-@singleton
 class Browser:
     cookies = None
     post_data = None
@@ -189,22 +188,28 @@ class Order:
         下单模式  暂时不清楚，使用正常步骤下单
         :return:
         """
-        # Debug
-        if Config().IS_DEBUG:
-            self.order_id = 'test'
-            self.order_did_success()
-            return random.randint(0, 10) > 7
+        if Const.IS_TEST or Config().IS_DEBUG:
+            OrderLog.add_quick_log('测试和调试模式禁止提交订单').flush()
+            return False
         return self.normal_order()
 
+    def stop_for_review(self, reason):
+        OrderLog.add_quick_log(f'{reason}，已停止当前任务，请先在铁路官网核对未完成订单').flush()
+        self.user_ins.order_review_required = True
+        self.query_ins.destroy()
+        return False
+
     def normal_order(self):
-        order_request_res = self.submit_order_request()
-        if order_request_res == -1:
-            return self.order_did_success()
-        elif not order_request_res:
-            return
+        if not self.submit_order_request():
+            return False
         init_res, self.is_slide, init_html = self.user_ins.request_init_dc_page()
         if not init_res:
-            return
+            return self.stop_for_review('订单页面初始化失败')
+        route = self.user_ins.ticket_info_for_passenger_form['queryLeftTicketRequestDTO']
+        if (route['from_station'] != self.query_ins.left_station_code or
+                route['to_station'] != self.query_ins.arrive_station_code or
+                route['station_train_code'] != self.query_ins.get_info_of_train_number()):
+            return self.stop_for_review('订单车次或站点与查询条件不符')
         slide_info = {}
         if self.is_slide:
             try:
@@ -217,22 +222,28 @@ class Order:
             OrderLog.add_quick_log('滑动验证码识别成功').flush()
         if not self.check_order_info(slide_info):
             return
+        if self.is_need_auth_code:
+            return self.stop_for_review('订单需要人工验证')
         if not self.get_queue_count():
             return
-        if not self.confirm_single_for_queue():
+        if not self.query_ins.is_alive or not self.confirm_single_for_queue():
             return
         order_id = self.query_order_wait_time()
         if order_id:  # 发送通知
             self.order_id = order_id
+            self.user_ins.order_review_required = True
             self.order_did_success()
             return True
-        return False
+        return self.stop_for_review('排队结束但未取得订单号')
 
     def order_did_success(self):
         OrderLog.print_ticket_did_ordered(self.order_id)
-        OrderLog.notification(OrderLog.MESSAGE_ORDER_SUCCESS_NOTIFICATION_TITLE,
+        OrderLog().notification(OrderLog.MESSAGE_ORDER_SUCCESS_NOTIFICATION_TITLE,
                               OrderLog.MESSAGE_ORDER_SUCCESS_NOTIFICATION_CONTENT.format(self.user_ins.user_name))
-        self.send_notification()
+        try:
+            self.send_notification()
+        except Exception as exc:
+            OrderLog.add_quick_log(f'订单已生成，通知异常（{type(exc).__name__}），请登录铁路官网核对').flush()
         return True
 
     def send_notification(self):
@@ -291,17 +302,16 @@ class Order:
             'query_from_station_name': self.query_ins.left_station,
             'query_to_station_name': self.query_ins.arrive_station,
         }
-        response = self.session.post(API_SUBMIT_ORDER_REQUEST, data)
+        response = self.session.post(API_SUBMIT_ORDER_REQUEST, data, allow_redirects=False)
         result = response.json()
-        if result.get('data') == '0':
+        if response.status_code != 200 or not result:
+            return self.stop_for_review('提交请求未收到有效响应')
+        if result.get('status') is not False and result.get('data') == '0':
             OrderLog.add_quick_log(OrderLog.MESSAGE_SUBMIT_ORDER_REQUEST_SUCCESS).flush()
             return True
         else:
-            if (str(result.get('messages', '')).find('未处理') >= 0):  # 未处理订单
-                # 0125 增加排队时长到 5 分钟之后，更多的是 排队失败，得通过拿到订单列表才能确认，再打个 TODO
-                # self.order_id = 0  # 需要拿到订单号 TODO
-                # return -1
-                pass
+            if '未处理' in str(result.get('messages', '')):
+                return self.stop_for_review('已存在未处理订单')
             OrderLog.add_quick_log(
                 OrderLog.MESSAGE_SUBMIT_ORDER_REQUEST_FAIL.format(
                     result.get('messages', CommonLog.MESSAGE_RESPONSE_EMPTY_ERROR))).flush()
@@ -338,7 +348,7 @@ class Order:
             })
         response = self.session.post(API_CHECK_ORDER_INFO, data)
         result = response.json()
-        if result.get('data.submitStatus'):  # 成功
+        if response.status_code == 200 and result.get('status') is not False and result.get('data.submitStatus') is True:
             # ifShowPassCode 需要验证码
             OrderLog.add_quick_log(OrderLog.MESSAGE_CHECK_ORDER_INFO_SUCCESS).flush()
             if result.get('data.ifShowPassCode') != 'N':
@@ -352,9 +362,9 @@ class Order:
                 error = result.get('data.errMsg', CommonLog.MESSAGE_RESPONSE_EMPTY_ERROR)
             else:
                 if result.get('data.checkSeatNum'):
-                    error = '无法提交您的订单! ' + result.get('data.errMsg')
+                    error = '无法提交您的订单! ' + str(result.get('data.errMsg') or '未返回错误说明')
                 else:
-                    error = '出票失败! ' + result.get('data.errMsg')
+                    error = '出票失败! ' + str(result.get('data.errMsg') or '未返回错误说明')
             OrderLog.add_quick_log(OrderLog.MESSAGE_CHECK_ORDER_INFO_FAIL.format(error)).flush()
         return False
 
@@ -376,7 +386,7 @@ class Order:
         """
         data = {  #
             'train_date': '{} 00:00:00 GMT+0800 (China Standard Time)'.format(
-                datetime.datetime.strptime(self.query_ins.left_date, '%Y-%m-%d').strftime("%a %h %d %Y")),
+                datetime.datetime.strptime(self.query_ins.left_date, '%Y-%m-%d').strftime("%a %b %d %Y")),
             'train_no': self.user_ins.ticket_info_for_passenger_form['queryLeftTicketRequestDTO']['train_no'],
             'stationTrainCode': self.user_ins.ticket_info_for_passenger_form['queryLeftTicketRequestDTO'][
                 'station_train_code'],
@@ -393,7 +403,7 @@ class Order:
         }
         response = self.session.post(API_GET_QUEUE_COUNT, data)
         result = response.json()
-        if result.get('status', False):  # 成功
+        if response.status_code == 200 and result.get('status') is True:
             """
             "data": { 
                 "count": "66",
@@ -406,21 +416,20 @@ class Order:
             """
             # if result.get('isRelogin') == 'Y': # 重新登录 TODO
 
-            ticket = result.get('data.ticket').split(',')  # 余票列表
-            # 这里可以判断 是真实是 硬座还是无座，避免自动分配到无座
-            ticket_number = ticket[0]  # 余票
-            if ticket_number != '充足' and int(ticket_number) <= 0:
-                if self.query_ins.current_seat == SeatType.NO_SEAT:  # 允许无座
-                    ticket_number = ticket[1]
-                if not int(ticket_number):  # 跳过无座
-                    OrderLog.add_quick_log(OrderLog.MESSAGE_GET_QUEUE_INFO_NO_SEAT).flush()
-                    return False
-
-            if result.get('data.op_2') == 'true':
+            raw = result.get('data.ticket')
+            if not isinstance(raw, str):
+                return self.stop_for_review('排队信息缺少余票字段')
+            counts = raw.split(',')
+            index = 1 if self.query_ins.current_seat == SeatType.NO_SEAT else 0
+            ticket_number = counts[index].strip() if index < len(counts) else ''
+            if ticket_number != '充足' and (not ticket_number.isdecimal() or
+                                         int(ticket_number) < max(1, self.query_ins.member_num_take)):
+                OrderLog.add_quick_log(OrderLog.MESSAGE_GET_QUEUE_INFO_NO_SEAT).flush()
+                return False
+            if str(result.get('data.op_2')).lower() == 'true':
                 OrderLog.add_quick_log(OrderLog.MESSAGE_GET_QUEUE_LESS_TICKET).flush()
                 return False
-
-            current_position = int(result.get('data.countT', 0))
+            current_position = result.get('data.countT') or 0
             OrderLog.add_quick_log(
                 OrderLog.MESSAGE_GET_QUEUE_INFO_SUCCESS.format(current_position, ticket_number)).flush()
             return True
@@ -466,11 +475,11 @@ class Order:
             'REPEAT_SUBMIT_TOKEN': self.user_ins.global_repeat_submit_token,
         }
 
-        if self.is_need_auth_code:  # 目前好像是都不需要了，有问题再处理
-            pass
-
-        response = self.session.post(API_CONFIRM_SINGLE_FOR_QUEUE, data)
+        response = self.session.post(API_CONFIRM_SINGLE_FOR_QUEUE, data, allow_redirects=False)
         result = response.json()
+        if (response.status_code != 200 or result.get('status') is False or
+                not isinstance(result.get('data.submitStatus'), bool)):
+            return self.stop_for_review('提交结果不明确')
 
         if 'data' in result:
             """
@@ -478,7 +487,7 @@ class Order:
                 "submitStatus": true
             }
             """
-            if result.get('data.submitStatus'):  # 成功
+            if result.get('data.submitStatus') is True:  # 成功
                 OrderLog.add_quick_log(OrderLog.MESSAGE_CONFIRM_SINGLE_FOR_QUEUE_SUCCESS).flush()
                 return True
             else:
@@ -502,7 +511,7 @@ class Order:
         """
         self.current_queue_wait = self.max_queue_wait
         self.queue_num = 0
-        while self.current_queue_wait:
+        while self.current_queue_wait > 0:
             self.current_queue_wait -= self.wait_queue_interval
             self.queue_num += 1
             # TODO 取消超时订单，待优化
@@ -516,7 +525,7 @@ class Order:
             response = self.session.get(API_QUERY_ORDER_WAIT_TIME.format(urllib.parse.urlencode(data)))
             result = response.json()
 
-            if result.get('status') and 'data' in result:
+            if response.status_code == 200 and result.get('status') is True and isinstance(result.get('data'), dict):
                 """
                "data": {
                     "queryOrderWaitTimeStatus": true,
@@ -530,15 +539,18 @@ class Order:
                 """
                 result_data = result['data']
                 order_id = result_data.get('orderId')
-                if order_id:  # 成功
+                if isinstance(order_id, str) and order_id.strip():  # 成功
                     return order_id
                 elif 'waitTime' in result_data:
                     # 计算等待时间
-                    wait_time = int(result_data.get('waitTime'))
+                    try:
+                        wait_time = int(result_data.get('waitTime'))
+                    except (ValueError, TypeError):
+                        return False
                     if wait_time == -1:  # 成功
                         # /otn/confirmPassenger/resultOrderForDcQueue 请求订单状态 目前不需要
                         # 不应该走到这
-                        return order_id
+                        return False
                     elif wait_time == -100:  # 重新获取订单号
                         pass
                     elif wait_time >= 0:  # 等待

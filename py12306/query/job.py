@@ -293,10 +293,16 @@ class Job:
                 return
 
     def do_order(self, user):
-        if not self.check_passengers() or not self.is_alive:
+        if not user.order_lock.acquire(blocking=False):
             return False
-        order = Order(user=user, query=self)
-        return order.order()
+        try:
+            if user.order_review_required or not user.is_alive or not self.is_alive or not self.check_passengers():
+                return False
+            if not self.is_alive or not user.is_alive or not user.is_ready:
+                return False
+            return Order(user=user, query=self).order()
+        finally:
+            user.order_lock.release()
 
     def get_results(self, response):
         """
