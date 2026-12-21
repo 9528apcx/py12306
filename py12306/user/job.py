@@ -118,7 +118,11 @@ class UserJob:
         self.is_ready = False
         UserLog.print_start_login(user=self)
         if self.type == 'qr':
-            return self.qr_login()
+            try:
+                return self.qr_login()
+            except RuntimeError as exc:
+                UserLog.add_quick_log(str(exc)).flush()
+                return False
         else:
             return self.login2()
 
@@ -218,8 +222,9 @@ class UserJob:
                 }
         self.session.headers.update(headers)
         cookies, post_data = Browser().request_init_slide2(self.session, data)
-        while not cookies or not post_data:
-            cookies, post_data = Browser().request_init_slide2(self.session, data)
+        if not cookies or not post_data:
+            UserLog.add_quick_log("登录初始化失败，本次未提交").flush()
+            return False
         for cookie in cookies:
             self.session.cookies.update({
                    cookie['name']: cookie['value']
@@ -279,6 +284,9 @@ class UserJob:
             time.sleep(sleep_time)
             self.request_device_id(self.retry_count % 20 == 0)
             self.retry_count += 1
+            if self.retry_count >= Config().REQUEST_MAX_RETRY:
+                self.retry_count = 0
+                raise RuntimeError("二维码下载达到重试上限")
             return self.download_code()
 
     def check_user_is_login(self):
@@ -353,9 +361,9 @@ class UserJob:
                        'RAIL_DEVICEID': Config().RAIL_DEVICEID,
                    })
             except Exception:
-                return self.request_device_id()
+                raise RuntimeError("设备信息响应无效")
         else:
-            return self.request_device_id()
+            raise RuntimeError("设备信息服务不可用")
 
     def request_device_id2(self):
         headers = {
@@ -379,9 +387,9 @@ class UserJob:
                            'RAIL_DEVICEID': Config().RAIL_DEVICEID,
                        })
             except Exception:
-                return self.request_device_id2()
+                raise RuntimeError("设备信息响应无效")
         else:
-            return self.request_device_id2()
+            raise RuntimeError("设备信息服务不可用")
 
     def login_did_success(self):
         """
@@ -493,10 +501,10 @@ class UserJob:
         return self.is_ready
 
     def wait_for_ready(self):
-        if self.is_ready: return self
-        UserLog.add_quick_log(UserLog.MESSAGE_WAIT_USER_INIT_COMPLETE.format(self.retry_time)).flush()
-        stay_second(self.retry_time)
-        return self.wait_for_ready()
+        while self.is_alive and not self.is_ready:
+            UserLog.add_quick_log(UserLog.MESSAGE_WAIT_USER_INIT_COMPLETE.format(self.retry_time)).flush()
+            stay_second(self.retry_time)
+        return self if self.is_alive else None
 
     def destroy(self):
         """
@@ -511,6 +519,14 @@ class UserJob:
             self.handle_login(expire=True)
 
     def get_user_passengers(self):
+        for _ in range(Config().REQUEST_MAX_RETRY):
+            if not self.is_alive:
+                break
+            if self._load_passengers():
+                return self.passengers
+        return []
+
+    def _load_passengers(self):
         if self.passengers: return self.passengers
         response = self.session.post(API_USER_PASSENGERS)
         result = response.json()
@@ -528,7 +544,7 @@ class UserJob:
             if Config().is_slave():
                 self.load_user_from_remote()  # 加载最新 cookie
             stay_second(wait_time)
-            return self.get_user_passengers()
+            return []
 
     def can_access_passengers(self):
         retry = 0
@@ -561,16 +577,19 @@ class UserJob:
             enc_str: 'aaaaaa'
         }]
         """
-        self.get_user_passengers()
+        if not self.get_user_passengers():
+            return False
         results = []
         for member in members:
+            if not member:
+                return False
             is_member_code = is_number(member)
             if not is_member_code:
                 if member[0] == "*":
-                    audlt = 1
+                    force_adult = 1
                     member = member[1:]
                 else:
-                    audlt = 0
+                    force_adult = 0
                 child_check = array_dict_find_by_key_value(results, 'name', member)
             if not is_member_code and child_check:
                 new_member = child_check.copy()
@@ -578,11 +597,11 @@ class UserJob:
                 new_member['type_text'] = dict_find_key_by_value(UserType.dicts, int(new_member['type']))
             else:
                 if is_member_code:
-                    passenger = array_dict_find_by_key_value(self.passengers, 'code', member)
+                    passenger = next((p for p in self.passengers if str(p.get('code')) == str(member)), None)
                 else:
                     passenger = array_dict_find_by_key_value(self.passengers, 'passenger_name', member)
-                    if audlt:
-                        passenger['passenger_type'] = UserType.ADULT
+                    if force_adult and passenger:
+                        passenger = dict(passenger, passenger_type=UserType.ADULT)
                 if not passenger:
                     UserLog.add_quick_log(
                         UserLog.MESSAGE_USER_PASSENGERS_IS_INVALID.format(self.user_name, member)).flush()

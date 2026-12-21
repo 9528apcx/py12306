@@ -102,7 +102,7 @@ class QueryLog(BaseLog):
             self.add_log('坐席：{}'.format('，'.join(job.allow_seats)))
             self.add_log('乘车人：{}'.format('，'.join(job.members)))
             if job.except_train_numbers:
-                train_number_message = '排除 ' + '，'.join(job.allow_train_numbers)
+                train_number_message = '排除 ' + '，'.join(job.except_train_numbers)
             else:
                 train_number_message = '，'.join(job.allow_train_numbers if job.allow_train_numbers else ['不筛选'])
             self.add_log('筛选车次：{}'.format(train_number_message))

@@ -20,15 +20,14 @@ class Request(HTMLSession):
                 f.write(chunk)
         return response
 
-    @staticmethod
-    def _handle_response(response, **kwargs) -> HTMLResponse:
+    def response_hook(self, response, **kwargs) -> HTMLResponse:
         """
         扩充 response
         :param response:
         :param kwargs:
         :return:
         """
-        response = HTMLSession._handle_response(response, **kwargs)
+        response = super().response_hook(response, **kwargs)
         expand_class(response, 'json', Request.json)
         return response
 
@@ -61,10 +60,12 @@ class Request(HTMLSession):
             return response
         except RequestException as e:
             from py12306.log.common_log import CommonLog
-            if e.response:
+            if e.response is not None:
                 response = e.response
+                if not hasattr(response, 'old_json'):
+                    response = self.response_hook(response)
             else:
-                response = HTMLResponse(HTMLSession)
+                response = HTMLResponse(self)
                 # response.status_code = 500
                 expand_class(response, 'json', Request.json)
             response.reason = response.reason if response.reason else CommonLog.MESSAGE_RESPONSE_EMPTY_ERROR

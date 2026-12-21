@@ -1,5 +1,5 @@
 from datetime import timedelta
-from datetime import datetime
+import re
 
 from py12306.app import app_available_check
 from py12306.cluster.cluster import Cluster
@@ -76,18 +76,21 @@ class Job:
 
     def init_data(self, info):
         self.id = md5(info)
-        self.left_dates = info.get('left_dates')
-        self.stations = info.get('stations')
+        self.left_dates = list(info.get('left_dates') or [])
+        self.stations = info.get('stations') or []
         self.stations = [self.stations] if isinstance(self.stations, dict) else self.stations
         if not self.job_name:  # name 不能被修改
             self.job_name = info.get('job_name',
-                                     '{} -> {}'.format(self.stations[0]['left'], self.stations[0]['arrive']))
+                                     '{} -> {}'.format(self.stations[0].get('left'), self.stations[0].get('arrive'))
+                                     if self.stations else '未配置车站')
 
         self.account_key = str(info.get('account_key'))
-        self.allow_seats = info.get('seats')
+        self.allow_seats = info.get('seats') or list(Config.SEAT_TYPES)
+        if isinstance(self.allow_seats, str):
+            self.allow_seats = [self.allow_seats]
         self.allow_train_numbers = info.get('train_numbers')
         self.except_train_numbers = info.get('except_train_numbers')
-        self.members = list(map(str, info.get('members')))
+        self.members = list(map(str, info.get('members') or []))
         self.member_num = len(self.members)
         self.member_num_take = self.member_num
         self.allow_less_member = bool(info.get('allow_less_member'))
@@ -97,12 +100,12 @@ class Job:
                 parts = period['from'].split(':')
                 if len(parts) == 2:
                     self.from_time = timedelta(
-                        hours=int(parts[0]), seconds=int(parts[1]))
+                        hours=int(parts[0]), minutes=int(parts[1]))
             if 'to' in period:
                 parts = period['to'].split(':')
                 if len(parts) == 2:
                     self.to_time = timedelta(
-                        hours=int(parts[0]), seconds=int(parts[1]))
+                        hours=int(parts[0]), minutes=int(parts[1]))
 
     def update_interval(self):
         self.interval = self.query.interval
@@ -117,15 +120,42 @@ class Job:
         :param job:
         :return:
         """
-        while True and self.is_alive:
+        while self.is_alive:
+            if not self.left_dates or not self.stations:
+                QueryLog.add_quick_log('请配置出发日期和车站').flush()
+                self.destroy()
+                return
             app_available_check()
+            if not self.query.get_query_api_type():
+                if Const.IS_TEST:
+                    raise RuntimeError('无法获取余票查询地址')
+                stay_second(self.retry_time)
+                continue
             QueryLog.print_job_start(self.job_name)
             for station in self.stations:
-                self.refresh_station(station)
-                for date in self.left_dates:
+                if not self.query.api_type:
+                    break
+                try:
+                    self.refresh_station(station)
+                except KeyError as exc:
+                    QueryLog.add_quick_log(f'车站不存在 {exc}，请检查站名').flush()
+                    self.destroy()
+                    return
+                for date in self.left_dates[:]:
                     self.left_date = date
-                    response = self.query_by_date(date)
+                    try:
+                        response = self.query_by_date(date)
+                    except (ValueError, RuntimeError) as exc:
+                        QueryLog.add_quick_log(f'跳过无效乘车日期 {date}，{exc}').flush()
+                        self.left_dates.remove(date)
+                        if not self.left_dates:
+                            self.destroy()
+                            return
+                        continue
                     self.handle_response(response)
+                    if not self.query.api_type:
+                        stay_second(self.retry_time)
+                        break
                     QueryLog.add_query_time_log(time=response.elapsed.total_seconds(), is_cdn=self.is_cdn)
                     if not self.is_alive: return
                     self.safe_stay()
@@ -141,9 +171,7 @@ class Job:
     def judge_date_legal(self, date):
         date_now = datetime.datetime.now()
         date_query = datetime.datetime.strptime(str(date), "%Y-%m-%d")
-        diff = (date_query - date_now).days
-        if date_now.day == date_query.day:
-            diff = 0
+        diff = (date_query.date() - date_now.date()).days
         if diff < 0:
             msg = '乘车日期错误，比当前时间还早！！'
             QueryLog.add_quick_log(msg).flush(publish=False)
@@ -187,20 +215,32 @@ class Job:
         if not results:
             return False
         for result in results:
+            if not isinstance(result, str):
+                continue
             self.ticket_info = ticket_info = result.split('|')
+            if len(ticket_info) <= self.INDEX_LEFT_DATE:
+                continue
+            if (ticket_info[self.INDEX_LEFT_STATION] != self.left_station_code or
+                    ticket_info[self.INDEX_ARRIVE_STATION] != self.arrive_station_code):
+                continue
+            if not re.fullmatch(r'(?:[01]\d|2[0-3]):[0-5]\d', self.get_info_of_train_left_time()):
+                continue
             if not self.is_trains_number_valid():  # 车次是否有效
                 continue
             QueryLog.add_log(QueryLog.MESSAGE_QUERY_LOG_OF_EVERY_TRAIN.format(self.get_info_of_train_number()))
             if not self.is_has_ticket(ticket_info):
                 continue
-            allow_seats = self.allow_seats if self.allow_seats else list(
-                Config.SEAT_TYPES.values())  # 未设置 则所有可用 TODO  合法检测
-            self.handle_seats(allow_seats, ticket_info)
+            self.handle_seats(self.allow_seats, ticket_info)
             if not self.is_alive: return
 
     def handle_seats(self, allow_seats, ticket_info):
         for seat in allow_seats:  # 检查座位是否有票
+            if not self.is_alive:
+                return
             self.set_seat(seat)
+            if self.current_seat is None or self.current_seat >= len(ticket_info):
+                continue
+            self.member_num_take = self.member_num
             ticket_of_seat = ticket_info[self.current_seat]
             if not self.is_has_ticket_by_seat(ticket_of_seat):  # 座位是否有效
                 continue
@@ -215,21 +255,22 @@ class Job:
                     QueryLog.add_quick_log(
                         QueryLog.MESSAGE_GIVE_UP_CHANCE_CAUSE_TICKET_NUM_LESS_THAN_SPECIFIED).flush()
                     continue
-            if Const.IS_TEST: return
-            # 检查完成 开始提交订单
-            QueryLog.print_ticket_available(left_date=self.get_info_of_left_date(),
-                                            train_number=self.get_info_of_train_number(),
-                                            rest_num=ticket_of_seat)
-            if User.is_empty():
-                QueryLog.add_quick_log(QueryLog.MESSAGE_USER_IS_EMPTY_WHEN_DO_ORDER.format(self.retry_time))
-                return stay_second(self.retry_time)
+            if Const.IS_TEST or not self.is_alive: return
+            if not self.members or User.is_empty():
+                return
 
+            if seat == '动卧' and self.current_order_seat == OrderSeatType.dicts['硬座']:
+                QueryLog.add_quick_log('动卧下单编码与硬座冲突，已停止本次提交').flush()
+                return
             order_result = False
             user = self.get_user()
-            if not user:
+            if not user or not user.is_alive or not user.is_ready:
                 QueryLog.add_quick_log(QueryLog.MESSAGE_ORDER_USER_IS_EMPTY.format(self.retry_time))
                 return stay_second(self.retry_time)
 
+            QueryLog.print_ticket_available(left_date=self.get_info_of_left_date(),
+                                            train_number=self.get_info_of_train_number(),
+                                            rest_num=ticket_of_seat)
             lock_id = Cluster.KEY_LOCK_DO_ORDER + '_' + user.key
             if Config().is_cluster_enabled():
                 if self.cluster.get_lock(lock_id, Cluster.lock_do_order_time,
@@ -247,10 +288,13 @@ class Job:
 
             # 任务已成功 通知集群停止任务
             if order_result:
+                self.is_alive = False
                 Event().job_destroy({'name': self.job_name})
+                return
 
     def do_order(self, user):
-        self.check_passengers()
+        if not self.check_passengers() or not self.is_alive:
+            return False
         order = Order(user=user, query=self)
         return order.order()
 
@@ -262,24 +306,29 @@ class Job:
         """
         if response.status_code != 200:
             QueryLog.print_query_error(response.reason, response.status_code)
+            self.query.api_type = None
             if self.interval_additional < self.interval_additional_max:
                 self.interval_additional += self.interval.get('min')
-        else:
-            self.interval_additional = 0
+            return False
         result = response.json().get('data.result')
-        return result if result else False
+        if not isinstance(result, list):
+            self.query.api_type = None
+            QueryLog.print_query_error('余票返回内容异常，下次查询将重新获取地址')
+            return False
+        self.interval_additional = 0
+        return result
 
     def is_has_ticket(self, ticket_info):
         return self.get_info_of_ticket_num() == 'Y' and self.get_info_of_order_text() == '预订'
 
     def is_has_ticket_by_seat(self, seat):
-        return seat != '' and seat != '无' and seat != '*'
+        return seat == '有' or (seat.isdecimal() and int(seat) > 0)
 
     def is_trains_number_valid(self):
         train_left_time = self.get_info_of_train_left_time()
         time_parts = train_left_time.split(':')
         left_time = timedelta(
-            hours=int(time_parts[0]), seconds=int(time_parts[1]))
+            hours=int(time_parts[0]), minutes=int(time_parts[1]))
         if left_time < self.from_time or left_time > self.to_time:
             return False
 
@@ -302,8 +351,8 @@ class Job:
         QueryLog.add_quick_log(QueryLog.MESSAGE_QUERY_JOB_BEING_DESTROY.format(self.job_name)).flush()
         # sys.exit(1) # 无法退出线程...
         # 手动移出jobs 防止单线程死循环
-        index = Query().jobs.index(self)
-        Query().jobs.pop(index)
+        if self in Query().jobs:
+            Query().jobs.remove(self)
 
     def safe_stay(self):
         origin_interval = get_interval_num(self.interval)
@@ -336,6 +385,7 @@ class Job:
                 self.set_passengers(passengers)
             else:  # 退出当前查询任务
                 self.destroy()
+                return False
         return True
 
     def refresh_station(self, station):
