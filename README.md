@@ -1,4 +1,39 @@
 # 🚂 py12306 购票助手
+
+## Windows 本地运行分支
+
+本分支使用 Python 3.11，管理页仅监听本机。请在仓库根目录运行以下 PowerShell 命令。
+
+```powershell
+py -3.11 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-local.txt
+.\.venv\Scripts\python.exe -X utf8 -m unittest discover
+.\.venv\Scripts\python.exe -X utf8 check_public.py
+```
+
+单元测试使用模拟响应。最后一条命令会以匿名会话访问铁路官网，检查登录页、登录状态、乘客接口的未登录响应、余票初始化和次日北京南至上海虹桥的查询结果。它不会读取本地账号或提交订单。匿名检查通过只能说明这些接口按预期响应。
+
+首次运行时，在根目录新建 UTF-8 编码的 `env.py`。已有配置请保留。先用 Python 的 `secrets.token_urlsafe(24)` 生成随机密码并填入下方空字符串，密码为空时无法登录。
+
+```python
+USER_ACCOUNTS = []
+QUERY_JOBS = []
+QUERY_JOB_THREAD_ENABLED = 1
+WEB_ENABLE = 1
+WEB_PORT = 8008
+WEB_USER = {'username': 'admin', 'password': ''}
+OUT_PUT_LOG_TO_FILE_ENABLED = 1
+NOTIFICATION_BY_VOICE_CODE = 0
+```
+
+运行 `start-local.cmd`，访问 [本机管理页](http://127.0.0.1:8008/)。管理页用于查看运行状态，账号和任务通过 `env.py` 配置。该文件会被程序执行，只使用自己信任的内容。保存配置可能立即启动任务。请先保持 `QUERY_JOBS` 为空，单独确认登录。不要将账号、运行目录或日志提交到 Git。
+
+实际扫码、下单和支付需要人工验证。若订单结果不明确，程序会暂停当前账号在本进程内的后续提交。先在铁路官网核对未完成订单，再决定是否重启。此保护无法跨进程生效。动卧的旧下单编码与硬座冲突，当前禁止自动提交该席别。
+
+---
+
+以下为上游项目原始说明。本分支的依赖和本地启动方式以上文为准。
+
 分布式，多账号，多任务购票
 
 ## Features
