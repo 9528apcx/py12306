@@ -7,3 +7,5 @@ env.py
 env.slave.py
 env.docker.py
 docker-compose.yml
+.venv/
+install.log

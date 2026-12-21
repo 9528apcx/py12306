@@ -55,7 +55,7 @@ class Web:
         debug = False
         if is_main_thread():
             debug = Config().IS_DEBUG
-        self.session.run(debug=debug, port=Config().WEB_PORT, host='0.0.0.0')
+        self.session.run(debug=debug, port=Config().WEB_PORT, host='127.0.0.1')
 
 
 if __name__ == '__main__':

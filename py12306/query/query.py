@@ -30,11 +30,9 @@ class Query:
 
     def __init__(self):
         self.session = Request()
-        self.request_device_id()
         self.cluster = Cluster()
         self.update_query_interval()
         self.update_query_jobs()
-        self.get_query_api_type()
 
     def update_query_interval(self, auto=False):
         self.interval = init_interval_by_number(Config().QUERY_INTERVAL)
@@ -43,6 +41,9 @@ class Query:
 
     def update_query_jobs(self, auto=False):
         self.query_jobs = Config().QUERY_JOBS
+        if self.query_jobs and not self.api_type:
+            self.request_device_id()
+            self.get_query_api_type()
         if auto:
             QueryLog.add_quick_log(QueryLog.MESSAGE_JOBS_DID_CHANGED).flush()
             self.refresh_jobs()
