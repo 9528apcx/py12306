@@ -48,6 +48,8 @@ class UserJob:
 
     def __init__(self, info):
         self.cluster = Cluster()
+        self.order_lock = threading.Lock()
+        self.order_review_required = False
         self.init_data(info)
 
     def init_data(self, info):
@@ -121,6 +123,7 @@ class UserJob:
             try:
                 return self.qr_login()
             except RuntimeError as exc:
+                self.is_alive = False
                 UserLog.add_quick_log(str(exc)).flush()
                 return False
         else:
@@ -138,20 +141,11 @@ class UserJob:
         }
         answer = AuthCode.get_auth_code(self.session)
         data['answer'] = answer
-        self.request_device_id()
+        self.prepare_login_session()
         response = self.session.post(API_BASE_LOGIN.get('url'), data)
         result = response.json()
-        if result.get('result_code') == 0:  # 登录成功
-            """
-            login 获得 cookie uamtk
-            auth/uamtk      不请求，会返回 uamtk票据内容为空
-            /otn/uamauthclient 能拿到用户名
-            """
-            new_tk = self.auth_uamtk()
-            user_name = self.auth_uamauthclient(new_tk)
-            self.update_user_info({'user_name': user_name})
-            self.login_did_success()
-            return True
+        if str(result.get('result_code')) == '0':
+            return self.finish_login()
         elif result.get('result_code') == 2:  # 账号之内错误
             # 登录失败，用户名或密码为空
             # 密码输入错误
@@ -164,10 +158,10 @@ class UserJob:
         return False
 
     def qr_login(self):
-        self.request_device_id()
+        self.prepare_login_session()
         image_uuid, png_path = self.download_code()
         last_time = time_int()
-        while True:
+        while self.is_alive:
             data = {
                 'RAIL_DEVICEID': self.session.cookies.get('RAIL_DEVICEID'),
                 'RAIL_EXPIRATION': self.session.cookies.get('RAIL_EXPIRATION'),
@@ -178,11 +172,8 @@ class UserJob:
             result = response.json()
             try:
                 result_code = int(result.get('result_code'))
-            except Exception:
-                if time_int() - last_time > 300:
-                    last_time = time_int()
-                    image_uuid, png_path = self.download_code()
-                continue
+            except (TypeError, ValueError):
+                raise RuntimeError('二维码状态响应异常，请在铁路官网确认登录要求')
             if result_code == 0:
                 time.sleep(get_interval_num(self.sleep_interval))
             elif result_code == 1:
@@ -195,20 +186,33 @@ class UserJob:
                     os.remove(png_path)
                 except Exception as e:
                     UserLog.add_quick_log('无法删除文件: {}'.format(e)).flush()
-                image_uuid, png_path = self.download_code()
+                raise RuntimeError('二维码已过期，请重新登录')
+            else:
+                raise RuntimeError('无法确认二维码状态，请在铁路官网确认登录要求')
             if time_int() - last_time > 300:
-                last_time = time_int()
-                image_uuid, png_path = self.download_code()
+                raise RuntimeError('扫码超时，请重新登录')
+        else:
+            return False
         try:
             os.remove(png_path)
         except Exception as e:
             UserLog.add_quick_log('无法删除文件: {}'.format(e)).flush()
 
-        self.session.get(API_USER_LOGIN, allow_redirects=True)
-        new_tk = self.auth_uamtk()
-        user_name = self.auth_uamauthclient(new_tk)
-        self.update_user_info({'user_name': user_name})
-        self.session.get(API_USER_LOGIN, allow_redirects=True)
+        self.session.get(API_USER_LOGIN['url'], allow_redirects=True)
+        return self.finish_login(qr=True)
+
+    def finish_login(self, qr=False):
+        self.is_ready = False
+        token = self.auth_uamtk()
+        name = self.auth_uamauthclient(token) if token else None
+        if not name:
+            UserLog.add_quick_log('铁路登录未完成，未取得用户身份').flush()
+            return False
+        if qr:
+            self.session.get(API_USER_LOGIN['url'], allow_redirects=True)
+        if not self.get_user_info():
+            UserLog.add_quick_log('铁路登录未确认，获取用户信息失败').flush()
+            return False
         self.login_did_success()
         return True
 
@@ -229,19 +233,12 @@ class UserJob:
             self.session.cookies.update({
                    cookie['name']: cookie['value']
             })
-        response = self.session.post(API_BASE_LOGIN.get('url')+ '?' + post_data)
+        response = self.session.post(API_BASE_LOGIN['url'], data=post_data,
+                                     headers={'Content-Type': 'application/x-www-form-urlencoded'},
+                                     allow_redirects=False)
         result = response.json()
-        if result.get('result_code') == 0:  # 登录成功
-            """
-            login 获得 cookie uamtk
-            auth/uamtk      不请求，会返回 uamtk票据内容为空
-            /otn/uamauthclient 能拿到用户名
-            """
-            new_tk = self.auth_uamtk()
-            user_name = self.auth_uamauthclient(new_tk)
-            self.update_user_info({'user_name': user_name})
-            self.login_did_success()
-            return True
+        if str(result.get('result_code')) == '0':
+            return self.finish_login()
         elif result.get('result_code') == 2:  # 账号之内错误
             # 登录失败，用户名或密码为空
             # 密码输入错误
@@ -258,13 +255,13 @@ class UserJob:
             UserLog.add_quick_log(UserLog.MESSAGE_QRCODE_DOWNLOADING).flush()
             response = self.session.post(API_AUTH_QRCODE_BASE64_DOWNLOAD.get('url'), data={'appid': 'otn'})
             result = response.json()
-            if result.get('result_code') == '0':
+            if str(result.get('result_code')) == '0' and result.get('uuid') and result.get('image'):
                 img_bytes = base64.b64decode(result.get('image'))
                 try:
                     os.mkdir(Config().USER_DATA_DIR + '/qrcode')
                 except FileExistsError:
                     pass
-                png_path = path.normpath(Config().USER_DATA_DIR + '/qrcode/%d.png' % time.time())
+                png_path = path.normpath(Config().USER_DATA_DIR + '/qrcode/%d.png' % time.time_ns())
                 with open(png_path, 'wb') as file:
                     file.write(img_bytes)
                     file.close()
@@ -273,7 +270,8 @@ class UserJob:
                 else:
                     print_qrcode(png_path)
                 UserLog.add_log(UserLog.MESSAGE_QRCODE_DOWNLOADED.format(png_path)).flush()
-                Notification.send_email_with_qrcode(Config().EMAIL_RECEIVER, '你有新的登录二维码啦!', png_path)
+                if Config().EMAIL_ENABLED:
+                    Notification.send_email_with_qrcode(Config().EMAIL_RECEIVER, '你有新的登录二维码啦!', png_path)
                 self.retry_count = 0
                 return result.get('uuid'), png_path
             raise KeyError('获取二维码失败: {}'.format(result.get('result_message')))
@@ -282,7 +280,6 @@ class UserJob:
             UserLog.add_quick_log(
                 UserLog.MESSAGE_QRCODE_FAIL.format(e, sleep_time)).flush()
             time.sleep(sleep_time)
-            self.request_device_id(self.retry_count % 20 == 0)
             self.retry_count += 1
             if self.retry_count >= Config().REQUEST_MAX_RETRY:
                 self.retry_count = 0
@@ -327,69 +324,10 @@ class UserJob:
             # TODO 处理获取失败情况
         return False
 
-    def request_device_id(self, force_renew = False):
-        """
-        获取加密后的浏览器特征 ID
-        :return:
-        """
-        # 判断cookie 是否过期，未过期可以不必下载
-        expire_time =  self.session.cookies.get('RAIL_EXPIRATION')
-        if not force_renew and expire_time and int(expire_time) - time_int_ms() > 0:
-            return
-        if 'pjialin' not in API_GET_BROWSER_DEVICE_ID:
-            return self.request_device_id2()
-        response = self.session.get(API_GET_BROWSER_DEVICE_ID)
-        if response.status_code == 200:
-            try:
-                result = json.loads(response.text)
-                headers = {
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/94.0.4606.61 Safari/537.36"
-                }
-                self.session.headers.update(headers)
-                response = self.session.get(base64.b64decode(result['id']).decode())
-                if response.text.find('callbackFunction') >= 0:
-                    result = response.text[18:-2]
-                result = json.loads(result)
-                if not Config().is_cache_rail_id_enabled():
-                   self.session.cookies.update({
-                       'RAIL_EXPIRATION': result.get('exp'),
-                       'RAIL_DEVICEID': result.get('dfp'),
-                   })
-                else:
-                   self.session.cookies.update({
-                       'RAIL_EXPIRATION': Config().RAIL_EXPIRATION,
-                       'RAIL_DEVICEID': Config().RAIL_DEVICEID,
-                   })
-            except Exception:
-                raise RuntimeError("设备信息响应无效")
-        else:
-            raise RuntimeError("设备信息服务不可用")
-
-    def request_device_id2(self):
-        headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/94.0.4606.61 Safari/537.36"
-        }
-        self.session.headers.update(headers)
-        response = self.session.get(API_GET_BROWSER_DEVICE_ID)
-        if response.status_code == 200:
-            try:
-                if response.text.find('callbackFunction') >= 0:
-                    result = response.text[18:-2]
-                    result = json.loads(result)
-                    if not Config().is_cache_rail_id_enabled():
-                       self.session.cookies.update({
-                           'RAIL_EXPIRATION': result.get('exp'),
-                           'RAIL_DEVICEID': result.get('dfp'),
-                       })
-                    else:
-                       self.session.cookies.update({
-                           'RAIL_EXPIRATION': Config().RAIL_EXPIRATION,
-                           'RAIL_DEVICEID': Config().RAIL_DEVICEID,
-                       })
-            except Exception:
-                raise RuntimeError("设备信息响应无效")
-        else:
-            raise RuntimeError("设备信息服务不可用")
+    def prepare_login_session(self):
+        response = self.session.get(API_LOGIN_PAGE, allow_redirects=False)
+        if response.status_code != 200 or 'J-userName' not in response.text:
+            raise RuntimeError('铁路登录页面不可用，请在官网确认服务状态')
 
     def login_did_success(self):
         """
@@ -398,8 +336,6 @@ class UserJob:
         """
         self.login_num += 1
         self.welcome_user()
-        self.save_user()
-        self.get_user_info()
         self.set_last_heartbeat()
         self.is_ready = True
 
@@ -457,7 +393,7 @@ class UserJob:
             result = response.json()
             user_data = result.get('data.userDTO.loginUserDTO')
             # 子节点访问会导致主节点登录失效 TODO 可快考虑实时同步 cookie
-            if user_data:
+            if isinstance(user_data, dict) and user_data.get('name'):
                 self.update_user_info({**user_data, **{'user_name': user_data.get('name')}})
                 self.save_user()
                 return True
@@ -513,6 +449,7 @@ class UserJob:
         """
         UserLog.add_quick_log(UserLog.MESSAGE_USER_BEING_DESTROY.format(self.user_name)).flush()
         self.is_alive = False
+        self.is_ready = False
 
     def response_login_check(self, response, **kwargs):
         if Config().is_master() and response.json().get('data.noLogin') == 'true':  # relogin
@@ -624,25 +561,48 @@ class UserJob:
         请求下单页面 拿到 token
         :return:
         """
-        data = {'_json_att': ''}
-        response = self.session.post(API_INITDC_URL, data)
-        html = response.text
-        token = re.search(r'var globalRepeatSubmitToken = \'(.+?)\'', html)
-        form = re.search(r'var ticketInfoForPassengerForm *= *(\{.+\})', html)
-        order = re.search(r'var orderRequestDTO *= *(\{.+\})', html)
-        # 系统忙，请稍后重试
-        if html.find('系统忙，请稍后重试') != -1:
-            OrderLog.add_quick_log(OrderLog.MESSAGE_REQUEST_INIT_DC_PAGE_FAIL).flush()  # 重试无用，直接跳过
-            return False, False, html
-        try:
-            self.global_repeat_submit_token = token.groups()[0]
-            self.ticket_info_for_passenger_form = json.loads(form.groups()[0].replace("'", '"'))
-            self.order_request_dto = json.loads(order.groups()[0].replace("'", '"'))
-        except Exception:
-            return False, False, html  # TODO Error
+        self.global_repeat_submit_token = None
+        self.ticket_info_for_passenger_form = None
+        self.order_request_dto = None
+        response = self.session.post(API_INITDC_URL, {'_json_att': ''}, allow_redirects=False)
+        if response.status_code != 200:
+            OrderLog.add_quick_log(
+                f'订单初始化失败（HTTP {response.status_code or "无响应"}），请在铁路官网检查登录和订单状态'
+            ).flush()
+            return False, False, ''
 
-        slide_val = re.search(r"var if_check_slide_passcode.*='(\d?)'", html)
-        is_slide = False
-        if slide_val:
-            is_slide = int(slide_val[1]) == 1
-        return True, is_slide, html
+        html = response.text
+        token = re.search(r"""\bglobalRepeatSubmitToken\s*=\s*['"]([^'"]+)['"]""", html)
+        try:
+            form = self._read_page_object(html, 'ticketInfoForPassengerForm')
+            order = self._read_page_object(html, 'orderRequestDTO')
+            route = form.get('queryLeftTicketRequestDTO')
+            if not token or not isinstance(route, dict) or not all(
+                    route.get(k) for k in ('train_no', 'station_train_code', 'from_station', 'to_station')):
+                raise ValueError
+            if not all(form.get(k) for k in ('leftTicketStr', 'purpose_codes', 'train_location', 'key_check_isChange')):
+                raise ValueError
+        except (ValueError, RecursionError):
+            OrderLog.add_quick_log('订单页面缺少必要字段，请在铁路官网核对订单').flush()
+            return False, False, ''
+
+        self.global_repeat_submit_token = token[1]
+        self.ticket_info_for_passenger_form = form
+        self.order_request_dto = order
+        slide = re.search(r"""\bif_check_slide_passcode\s*=\s*['"]?1\b""", html)
+        return True, bool(slide), html
+
+    @staticmethod
+    def _read_page_object(html, name):
+        match = re.search(r'\b' + re.escape(name) + r'\s*=\s*', html)
+        if not match:
+            raise ValueError(name)
+        source = html[match.end():]
+        decoder = json.JSONDecoder()
+        try:
+            value, _ = decoder.raw_decode(source)
+        except json.JSONDecodeError:
+            value, _ = decoder.raw_decode(source.replace("'", '"'))
+        if not isinstance(value, dict):
+            raise ValueError(name)
+        return value

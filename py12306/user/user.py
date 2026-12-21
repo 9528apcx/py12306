@@ -52,19 +52,20 @@ class User:
         return user
 
     def refresh_users(self, old):
-        for account in self.user_accounts:
-            key = account.get('key')
-            old_account = array_dict_find_by_key_value(old, 'key', key)
-            if old_account and account != old_account:
-                user = self.get_user(key)
-                user.init_data(account)
-            elif not old_account:  # 新用户 添加到 多线程
+        previous = {str(item.get('key')): item for item in old}
+        current = {str(item.get('key')): item for item in self.user_accounts}
+        for user in self.users[:]:
+            if previous.get(user.key) != current.get(user.key):
+                user.destroy()
+                self.users.remove(user)
+                from py12306.query.query import Query
+                for job in Query().jobs:
+                    if job.account_key == user.key:
+                        job.passengers = []
+        for key, account in current.items():
+            if previous.get(key) != account:
                 new_user = self.init_user(account)
                 create_thread_and_run(jobs=new_user, callback_name='run', wait=Const.IS_TEST)
-
-        for account in old:  # 退出已删除的用户
-            if not array_dict_find_by_key_value(self.user_accounts, 'key', account.get('key')):
-                Event().user_job_destroy({'key': account.get('key')})
 
     @classmethod
     def is_empty(cls):
@@ -75,7 +76,7 @@ class User:
     def get_user(cls, key) -> UserJob:
         self = cls()
         for user in self.users:
-            if user.key == key: return user
+            if user.key == str(key): return user
         return None
 
     @classmethod
@@ -89,5 +90,5 @@ class User:
 
         for user in self.users:
             assert isinstance(user, UserJob)
-            if user.key == key and user.wait_for_ready():
+            if user.key == str(key) and user.wait_for_ready():
                 return user.get_passengers_by_members(members)

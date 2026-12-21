@@ -97,7 +97,7 @@ class LocalTests(unittest.TestCase):
 
     def test_failed_passengers_stop_order(self):
         with patch.object(self.job, 'check_passengers', return_value=False), patch('py12306.query.job.Order') as order:
-            self.assertFalse(self.job.do_order(Mock()))
+            self.assertFalse(self.job.do_order(UserJob({})))
             order.assert_not_called()
 
     def test_passenger_retry_limit(self):
@@ -106,11 +106,11 @@ class LocalTests(unittest.TestCase):
             self.assertEqual(user.get_user_passengers(), [])
             self.assertEqual(load.call_count, self.config.REQUEST_MAX_RETRY)
 
-    def test_device_failure(self):
+    def test_login_page_failure(self):
         user = UserJob({})
         with patch.object(user.session, 'get', return_value=Mock(status_code=503)) as get:
             with self.assertRaises(RuntimeError):
-                user.request_device_id()
+                user.prepare_login_session()
             get.assert_called_once()
 
     def test_web_boundary(self):
