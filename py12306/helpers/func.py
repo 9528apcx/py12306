@@ -102,8 +102,8 @@ def get_file_modify_time(filePath):
 
 
 def get_file_total_line_num(file, encoding='utf-8'):
-    with open(file, 'r', encoding=encoding) as f:
-        return len(f.readlines())
+    with open(file, 'r', encoding=encoding, errors='replace') as f:
+        return sum(1 for _ in f)
 
 
 def touch_file(path):
@@ -135,7 +135,7 @@ def create_thread_and_run(jobs, callback_name, wait=True, daemon=True, args=(), 
     if not isinstance(jobs, list): jobs = [jobs]
     for job in jobs:
         thread = threading.Thread(target=getattr(job, callback_name), args=args, kwargs=kwargs)
-        thread.setDaemon(daemon)
+        thread.daemon = daemon
         thread.start()
         threads.append(thread)
     if wait:

@@ -11,7 +11,8 @@ class Station:
 
     def __init__(self):
         if path.exists(Config().STATION_FILE):
-            result = open(Config().STATION_FILE, encoding='utf-8').read()
+            with open(Config().STATION_FILE, encoding='utf-8-sig') as source:
+                result = source.read().strip()
             result = result.lstrip('@').split('@')
             for i in result:
                 tmp_info = i.split('|')

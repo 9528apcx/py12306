@@ -20,13 +20,13 @@ def log_output():
     日志
     :return:
     """
-    last_line = int(request.args.get('line', 0))
-    limit = int(request.args.get('limit', 10))
+    last_line = max(-1, request.args.get('line', 0, type=int))
+    limit = min(500, max(1, request.args.get('limit', 10, type=int)))
     max_old = 200  # 取最新时 往后再取的数
     file = Config().OUT_PUT_LOG_TO_FILE_PATH
     res = []
 
-    if last_line == -1:
+    if last_line == -1 and Config().OUT_PUT_LOG_TO_FILE_ENABLED:
         total_line = get_file_total_line_num(file)
         last_line = total_line - max_old if total_line > max_old else 0
         ranges = range(last_line, last_line + max_old + limit)
@@ -35,7 +35,7 @@ def log_output():
         ranges = range(last_line, last_line + limit)
 
     if Config().OUT_PUT_LOG_TO_FILE_ENABLED:
-        with open(Config().OUT_PUT_LOG_TO_FILE_PATH, 'r', encoding='utf-8') as f:
+        with open(Config().OUT_PUT_LOG_TO_FILE_PATH, 'r', encoding='utf-8', errors='replace') as f:
             res = pick_file_lines(f, ranges)
 
         # linecache.updatecache(file) # 使用 linecache windows 平台会出来编码问题 暂时弃用

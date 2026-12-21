@@ -236,7 +236,8 @@ class EnvLoader:
     def load_with_file(cls, file):
         self = cls()
         if path.exists(file):
-            env_content = open(file, encoding='utf8').read()
+            with open(file, encoding='utf-8-sig') as source:
+                env_content = source.read()
             content = re.sub(r'^([A-Z]+)_', r'self.\1_', env_content, flags=re.M)
             exec(content)
         return self.envs

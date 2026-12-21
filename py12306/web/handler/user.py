@@ -16,8 +16,11 @@ def login():
     用户登录
     :return:
     """
-    username = request.json.get('username', None)
-    password = request.json.get('password', None)
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(msg='登录参数无效'), 400
+    username = data.get('username')
+    password = data.get('password')
     if username and password and username == Config().WEB_USER.get('username') and password == Config().WEB_USER.get(
             'password'):
         access_token = create_access_token(identity=username)

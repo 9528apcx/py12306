@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 import json
 import logging
+import secrets
 from datetime import timedelta
 
 from flask import Flask, request
@@ -19,11 +20,12 @@ class Web:
 
     def __init__(self):
         self.session = Flask(__name__)
+        self.session.config['TRUSTED_HOSTS'] = ['127.0.0.1', 'localhost']
         self.log = logging.getLogger('werkzeug')
         self.log.setLevel(logging.ERROR)
 
         self.register_blueprint()
-        self.session.config['JWT_SECRET_KEY'] = 'secret'  # 目前都是本地，暂不用放配置文件
+        self.session.config['JWT_SECRET_KEY'] = secrets.token_hex(32)
         self.session.config['JWT_ACCESS_TOKEN_EXPIRES'] = timedelta(seconds=60 * 60 * 24 * 7)  # Token 超时时间 7 天
         self.jwt = JWTManager(self.session)
 
@@ -45,7 +47,7 @@ class Web:
         self.start()
 
     def start(self):
-        if not Config().WEB_ENABLE or Config().is_slave(): return
+        if Const.IS_TEST or not Config().WEB_ENABLE or Config().is_slave(): return
         # if Config().IS_DEBUG:
         #     self.run_session()
         # else:

@@ -29,10 +29,6 @@ class BaseLog:
         from py12306.cluster.cluster import Cluster
         self = cls()
         logs = self.get_logs()
-        # 输出到文件
-        if file == None and Config().OUT_PUT_LOG_TO_FILE_ENABLED and not Const.IS_TEST:  # TODO 文件无法写入友好提示
-            file = open(Config().OUT_PUT_LOG_TO_FILE_PATH, 'a', encoding='utf-8')
-        if not file: file = None
         # 输出日志到各个节点
         if publish and self.quick_log and Config().is_cluster_enabled() and Cluster().is_ready:  #
             f = io.StringIO()
@@ -40,8 +36,11 @@ class BaseLog:
                 print(*logs, sep=sep, end='' if end == '\n' else end)
             out = f.getvalue()
             Cluster().publish_log_message(out)
+        elif file is None and Config().OUT_PUT_LOG_TO_FILE_ENABLED and not Const.IS_TEST:
+            with open(Config().OUT_PUT_LOG_TO_FILE_PATH, 'a', encoding='utf-8') as output:
+                print(*logs, sep=sep, end=end, file=output)
         else:
-            print(*logs, sep=sep, end=end, file=file)
+            print(*logs, sep=sep, end=end, file=None if file is False else file)
         self.empty_logs(logs)
         if exit: sys.exit()
 
