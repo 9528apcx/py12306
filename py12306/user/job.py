@@ -1,4 +1,6 @@
 import base64
+import subprocess
+import sys
 import pickle
 import re
 from os import path
@@ -94,7 +96,7 @@ class UserJob:
             if not self.load_user() and not self.handle_login(): return
 
         self.user_did_load()
-        message = UserLog.MESSAGE_USER_HEARTBEAT_NORMAL.format(self.get_name(), Config().USER_HEARTBEAT_INTERVAL)
+        message = UserLog.MESSAGE_USER_HEARTBEAT_NORMAL.format(self.user_name, Config().USER_HEARTBEAT_INTERVAL)
         UserLog.add_quick_log(message).flush()
 
     def get_last_heartbeat(self):
@@ -159,7 +161,17 @@ class UserJob:
 
     def qr_login(self):
         self.prepare_login_session()
+        self.qr_viewer = None
+        try:
+            return self._poll_qr()
+        finally:
+            if self.qr_viewer:
+                self.qr_viewer.stdin.close()
+                self.qr_viewer.wait(timeout=5)
+
+    def _poll_qr(self):
         image_uuid, png_path = self.download_code()
+        refreshes = 0
         last_time = time_int()
         while self.is_alive:
             data = {
@@ -168,6 +180,8 @@ class UserJob:
                 'uuid': image_uuid,
                 'appid': 'otn'
             }
+            if self.qr_viewer and self.qr_viewer.poll() is not None:
+                raise RuntimeError('扫码窗口已关闭')
             response = self.session.post(API_AUTH_QRCODE_CHECK.get('url'), data)
             result = response.json()
             try:
@@ -177,6 +191,8 @@ class UserJob:
             if result_code == 0:
                 time.sleep(get_interval_num(self.sleep_interval))
             elif result_code == 1:
+                if self.qr_viewer:
+                    print('confirm', file=self.qr_viewer.stdin, flush=True)
                 UserLog.add_quick_log('请确认登录').flush()
                 time.sleep(get_interval_num(self.sleep_interval))
             elif result_code == 2:
@@ -186,7 +202,14 @@ class UserJob:
                     os.remove(png_path)
                 except Exception as e:
                     UserLog.add_quick_log('无法删除文件: {}'.format(e)).flush()
-                raise RuntimeError('二维码已过期，请重新登录')
+                age = time_int() - last_time
+                UserLog.add_quick_log(f'二维码已过期，已等待 {age} 秒').flush()
+                if not self.qr_viewer or refreshes >= 3 or age < 5:
+                    raise RuntimeError('请重新启动扫码登录')
+                print('expired', file=self.qr_viewer.stdin, flush=True)
+                refreshes += 1
+                image_uuid, png_path = self.download_code()
+                last_time = time_int()
             else:
                 raise RuntimeError('无法确认二维码状态，请在铁路官网确认登录要求')
             if time_int() - last_time > 300:
@@ -214,6 +237,8 @@ class UserJob:
             UserLog.add_quick_log('铁路登录未确认，获取用户信息失败').flush()
             return False
         self.login_did_success()
+        if qr and not Config().QUERY_JOBS and not self.can_access_passengers():
+            UserLog.add_quick_log('已确认身份，乘客接口暂未通过校验').flush()
         return True
 
     def login2(self):
@@ -266,7 +291,12 @@ class UserJob:
                     file.write(img_bytes)
                     file.close()
                 if os.name == 'nt':
-                    os.startfile(png_path)
+                    if not self.qr_viewer:
+                        self.qr_viewer = subprocess.Popen(
+                            [sys.executable, '-m', 'py12306.helpers.qr_window'],
+                            stdin=subprocess.PIPE, text=True, encoding='ascii',
+                            creationflags=subprocess.CREATE_NO_WINDOW)
+                    print(result['image'], file=self.qr_viewer.stdin, flush=True)
                 else:
                     print_qrcode(png_path)
                 UserLog.add_log(UserLog.MESSAGE_QRCODE_DOWNLOADED.format(png_path)).flush()
@@ -489,7 +519,12 @@ class UserJob:
             retry += 1
             response = self.session.post(API_USER_PASSENGERS)
             result = response.json()
-            if result.get('data.normal_passengers'):
+            passengers = result.get('data.normal_passengers')
+            if (response.status_code == 200 and result.get('status') is True
+                    and str(result.get('data.noLogin')).lower() != 'true'
+                    and isinstance(passengers, list)
+                    and all(isinstance(item, dict) and item.get('passenger_name') for item in passengers)):
+                UserLog.add_quick_log(f'乘客接口校验成功，共 {len(passengers)} 人').flush()
                 return True
             else:
                 wait_time = get_interval_num(self.sleep_interval)

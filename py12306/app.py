@@ -83,6 +83,8 @@ class App:
 
     @classmethod
     def check_auto_code(cls):
+        if all(account.get('type') == 'qr' for account in Config().USER_ACCOUNTS):
+            return True
         if Config().AUTO_CODE_PLATFORM == 'free' or Config().AUTO_CODE_PLATFORM == 'user': return True
         if not Config().AUTO_CODE_ACCOUNT.get('user') or not Config().AUTO_CODE_ACCOUNT.get('pwd'):
             return False

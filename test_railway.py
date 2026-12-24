@@ -59,6 +59,31 @@ class RailwayTests(unittest.TestCase):
             self.user.session.get.assert_called_once_with(API_USER_LOGIN['url'], allow_redirects=True)
             self.assertFalse(self.user.is_ready)
 
+    def test_qr_does_not_require_captcha_provider(self):
+        from py12306.app import App
+        with patch.object(Config(), 'AUTO_CODE_PLATFORM', ''), patch.object(Config(), 'AUTO_CODE_ACCOUNT', {}), \
+                patch.object(Config(), 'USER_ACCOUNTS', [dict(type='qr')]):
+            self.assertTrue(App.check_auto_code())
+
+    def test_empty_jobs_still_check_passengers(self):
+        with patch.object(Config(), 'QUERY_JOBS', []), \
+                patch.object(self.user, 'auth_uamtk', return_value='fixture'), \
+                patch.object(self.user, 'auth_uamauthclient', return_value='fixture'), \
+                patch.object(self.user, 'get_user_info', return_value=True), \
+                patch.object(self.user, 'can_access_passengers', return_value=True) as check:
+            self.assertTrue(self.user.finish_login(qr=True))
+            check.assert_called_once()
+            self.assertTrue(self.user.is_ready)
+
+    def test_passenger_check_rejects_anonymous_response(self):
+        with patch.object(Config(), 'REQUEST_MAX_RETRY', 1), patch('py12306.user.job.stay_second'):
+            for anonymous, people, expected in [('true', [], False), ('false', [], True),
+                                                 ('false', [{}], False),
+                                                 ('false', [{'passenger_name': 'fixture'}], True)]:
+                self.post.return_value = reply(dict(status=True, data=dict(
+                    noLogin=anonymous, normal_passengers=people)))
+                self.assertEqual(self.user.can_access_passengers(), expected)
+
     def test_invalid_qr_response_stops_poll(self):
         self.post.return_value = reply()
         with patch.object(self.user, 'prepare_login_session'), \

@@ -56,7 +56,7 @@ class UserLog(BaseLog):
     @classmethod
     def print_welcome_user(cls, user):
         self = cls()
-        self.add_quick_log('# 欢迎回来，{} #\n'.format(user.get_name()))
+        self.add_quick_log('# 欢迎回来，{} #\n'.format(user.user_name))
         self.flush()
         return self
 
